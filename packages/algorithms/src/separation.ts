@@ -37,7 +37,7 @@ import { generateId } from "@sfn-ink-suite/shared";
 
 // ─── Overlay color table ──────────────────────────────────────────────────────
 // White and WhiteBase have no overlay color (legacy: overlayRgba = false).
-// They are absent from this map; the planner omits `overlay` for those plates.
+// They are absent from this map; the planner sets overlay = false for those plates.
 
 const OVERLAY: Readonly<Partial<Record<string, RGBA>>> = {
   Red:      [1, 0, 0, 1],
@@ -69,9 +69,7 @@ function makePlate(name: string, filter: FilterSpec): PlatePlan {
     blendMode: "normal",
   };
   const overlay = OVERLAY[name];
-  if (overlay !== undefined) {
-    plate.overlay = overlay;
-  }
+  plate.overlay = overlay !== undefined ? overlay : false;
   return plate;
 }
 
@@ -81,10 +79,13 @@ function makePlate(name: string, filter: FilterSpec): PlatePlan {
  * Compute merge plans from the full ordered hue-name list and their histogram
  * split values, following the recovered smartMergeHueSplits behavior:
  *
- *   for each hue at index i where 0 < split ≤ threshold:
+ *   for each hue at index i where split > 0 AND (split ≤ threshold OR split === 2):
  *     target = immediate previous hue (wrapping), if its split > 0
  *     else  = immediate next hue (wrapping), if its split > 0
  *     else  = no merge emitted
+ *
+ * Legacy special rule: split === 2 always triggers a merge, even when
+ * threshold is 0 or 1.
  */
 function computeMerges(
   hueNames: readonly HueName[],
@@ -96,7 +97,7 @@ function computeMerges(
 
   for (let i = 0; i < n; i++) {
     const split = splits[i] ?? 0;
-    if (split <= 0 || split > threshold) continue;
+    if (!(split > 0 && (split <= threshold || split === 2))) continue;
 
     const sourceName = hueNames[i]!;
 

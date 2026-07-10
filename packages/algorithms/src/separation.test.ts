@@ -250,7 +250,7 @@ describe("SeparationPlanner — overlay colors", () => {
       histogram: makeHistogram(),
       settings: BASE_6,
     });
-    expect(plates.find((p) => p.name === "White")?.overlay).toBeUndefined();
+    expect(plates.find((p) => p.name === "White")?.overlay).toBe(false);
   });
 
   it("WhiteBase has no overlay (legacy: false)", () => {
@@ -259,7 +259,7 @@ describe("SeparationPlanner — overlay colors", () => {
       histogram: makeHistogram(),
       settings: BASE_6,
     });
-    expect(plates.find((p) => p.name === "WhiteBase")?.overlay).toBeUndefined();
+    expect(plates.find((p) => p.name === "WhiteBase")?.overlay).toBe(false);
   });
 
   it("Black overlay is [0, 0, 0, 1]", () => {
@@ -408,10 +408,32 @@ describe("SeparationPlanner — threshold-based smart merging", () => {
     expect(merges[0]?.sourceName).toBe("Yellow");
   });
 
-  it("split=2 does NOT merge when threshold=1", () => {
+  it("split=2 merges when threshold=0 (legacy special rule: split===2 always merges)", () => {
+    // Yellow (idx 1) split=2, threshold=0 → legacy rule forces merge to Red.
     const { merges } = separationPlanner.plan({
       sourceLayerId: "src",
       histogram: makeHistogram([100, 2, 100, 100, 100, 100]),
+      settings: { ...BASE_6, smartMerge: true, smartMergeThreshold: 0 },
+    });
+    expect(merges).toHaveLength(1);
+    expect(merges[0]).toEqual({ sourceName: "Yellow", targetName: "Red" });
+  });
+
+  it("split=2 merges when threshold=1 (legacy special rule: split===2 always merges)", () => {
+    // Yellow (idx 1) split=2, threshold=1 → legacy rule forces merge to Red.
+    const { merges } = separationPlanner.plan({
+      sourceLayerId: "src",
+      histogram: makeHistogram([100, 2, 100, 100, 100, 100]),
+      settings: { ...BASE_6, smartMerge: true, smartMergeThreshold: 1 },
+    });
+    expect(merges).toHaveLength(1);
+    expect(merges[0]).toEqual({ sourceName: "Yellow", targetName: "Red" });
+  });
+
+  it("split=3 does NOT merge when threshold=1 (split=3 has no special rule)", () => {
+    const { merges } = separationPlanner.plan({
+      sourceLayerId: "src",
+      histogram: makeHistogram([100, 3, 100, 100, 100, 100]),
       settings: { ...BASE_6, smartMerge: true, smartMergeThreshold: 1 },
     });
     expect(merges).toHaveLength(0);
