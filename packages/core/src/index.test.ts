@@ -1,16 +1,422 @@
+/**
+ * packages/core/src/index.test.ts
+ *
+ * Phase 8 tests for FlatGlCoreEngine.
+ *
+ * All tests inject a fake in-memory renderer and a minimal fake planner so
+ * the suite runs headlessly in Node without @flat-gl/core.
+ */
 import { describe, expect, it } from "vitest";
+import type { CoreEvent, RenderLayer, Renderer, SeparationPlanner } from "@sfn-ink-suite/contracts";
 import { createCoreEngine } from "./index";
 
-describe("Phase 4A stub", () => {
-  it("CoreEngine.separate throws not-implemented until Phase 8", async () => {
-    const engine = createCoreEngine();
+// ─── Fake renderer ────────────────────────────────────────────────────────────
+
+function makeFakeRenderer(): Renderer & { destroyed: boolean; layerCount(): number } {
+  let counter = 0;
+  const layers = new Map<string, RenderLayer>();
+  let destroyed = false;
+
+  return {
+    get destroyed() {
+      return destroyed;
+    },
+    layerCount() {
+      return layers.size;
+    },
+    createSurface() {
+      throw new Error("createSurface not expected in these tests");
+    },
+    async createLayer(_source) {
+      const id = `rl-${++counter}`;
+      const rl: RenderLayer = { id, name: "Layer", visible: true, zIndex: 0, filters: [] };
+      layers.set(id, rl);
+      return rl;
+    },
+    async applyFilters(rl, filters) {
+      rl.filters = filters;
+    },
+    setVisibility(rl, visible) {
+      rl.visible = visible;
+    },
+    async merge(source, _target) {
+      layers.delete(source.id);
+    },
+    async clone(rl) {
+      const id = `rl-${++counter}`;
+      const cloned: RenderLayer = { ...rl, id, filters: [...rl.filters] };
+      layers.set(id, cloned);
+      return cloned;
+    },
+    extractPixels() {
+      return new Uint8Array(4);
+    },
+    removeLayer(rl) {
+      layers.delete(rl.id);
+    },
+    destroy() {
+      layers.clear();
+      destroyed = true;
+    },
+  };
+}
+
+// ─── Fake planners ────────────────────────────────────────────────────────────
+
+const twoPlatesPlanner: SeparationPlanner = {
+  plan({ sourceLayerId }) {
+    return {
+      sourceLayerId,
+      plates: [
+        {
+          id: "p1",
+          name: "Cyan",
+          filter: { kind: "separate-hue", hue: "Cyan", arc: 60, quadtone: false },
+          overlay: [0, 1, 1, 1],
+          visible: true,
+          blendMode: "normal",
+        },
+        {
+          id: "p2",
+          name: "WhiteBase",
+          filter: { kind: "separate-whitebase", quadtone: false },
+          visible: false,
+          blendMode: "normal",
+        },
+      ],
+      merges: [],
+    };
+  },
+};
+
+const noPlatesPlanner: SeparationPlanner = {
+  plan({ sourceLayerId }) {
+    return { sourceLayerId, plates: [], merges: [] };
+  },
+};
+
+const mergesPlanner: SeparationPlanner = {
+  plan({ sourceLayerId }) {
+    return {
+      sourceLayerId,
+      plates: [
+        {
+          id: "p1",
+          name: "Cyan",
+          filter: { kind: "separate-hue", hue: "Cyan", arc: 60, quadtone: false },
+          visible: true,
+          blendMode: "normal",
+        },
+        {
+          id: "p2",
+          name: "Blue",
+          filter: { kind: "separate-hue", hue: "Blue", arc: 60, quadtone: false },
+          visible: true,
+          blendMode: "normal",
+        },
+      ],
+      merges: [{ sourceName: "Blue", targetName: "Cyan" }],
+    };
+  },
+};
+
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+
+const TEST_FILE = new File([new Uint8Array(4)], "test.png", { type: "image/png" });
+
+// ─── open ─────────────────────────────────────────────────────────────────────
+
+describe("FlatGlCoreEngine — open", () => {
+  it("returns a project with a single Original layer", async () => {
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: noPlatesPlanner });
+    const project = await engine.open(TEST_FILE);
+
+    expect(project.name).toBe("test.png");
+    expect(project.layers).toHaveLength(1);
+    expect(project.layers[0]?.name).toBe("Original");
+    expect(project.layers[0]?.sourceKind).toBe("original");
+    expect(project.layers[0]?.visible).toBe(true);
+  });
+
+  it("emits project.opened", async () => {
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: noPlatesPlanner });
+    const events: CoreEvent[] = [];
+    engine.on((e) => events.push(e));
+
+    const project = await engine.open(TEST_FILE);
+
+    expect(events).toHaveLength(1);
+    expect(events[0]).toEqual({ type: "project.opened", projectId: project.id });
+  });
+
+  it("replaces a previous project without destroying the renderer", async () => {
+    const renderer = makeFakeRenderer();
+    const engine = createCoreEngine({ renderer, planner: noPlatesPlanner });
+
+    await engine.open(TEST_FILE);
+    const second = await engine.open(new File([new Uint8Array(4)], "second.png", { type: "image/png" }));
+
+    expect(second.name).toBe("second.png");
+    expect(renderer.destroyed).toBe(false);
+  });
+});
+
+// ─── separate ────────────────────────────────────────────────────────────────
+
+describe("FlatGlCoreEngine — separate", () => {
+  it("adds plate layers and records updated settings", async () => {
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: twoPlatesPlanner });
+
+    await engine.open(TEST_FILE);
+    const project = await engine.separate({
+      colors: 6,
+      includeGray: false,
+      smartMerge: false,
+      smartMergeThreshold: 2,
+    });
+
+    // Original (hidden) + 2 plates = 3 layers
+    expect(project.layers).toHaveLength(3);
+    expect(project.layers[0]?.name).toBe("Original");
+    expect(project.layers[0]?.visible).toBe(false); // hidden post-separation
+    expect(project.layers[1]?.name).toBe("Cyan");
+    expect(project.layers[2]?.name).toBe("WhiteBase");
+    expect(project.settings.colors).toBe(6);
+  });
+
+  it("applies linear-burn to non-white-family plates", async () => {
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: twoPlatesPlanner });
+
+    await engine.open(TEST_FILE);
+    const project = await engine.separate({
+      colors: 6,
+      includeGray: false,
+      smartMerge: false,
+      smartMergeThreshold: 2,
+    });
+
+    const cyanPlate = project.layers.find((l) => l.name === "Cyan");
+    expect(cyanPlate?.blendMode).toBe("linear-burn");
+  });
+
+  it("hides white-family plates (separate-whitebase)", async () => {
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: twoPlatesPlanner });
+
+    await engine.open(TEST_FILE);
+    const project = await engine.separate({
+      colors: 6,
+      includeGray: false,
+      smartMerge: false,
+      smartMergeThreshold: 2,
+    });
+
+    const whiteBasePlate = project.layers.find((l) => l.name === "WhiteBase");
+    expect(whiteBasePlate?.visible).toBe(false);
+    expect(whiteBasePlate?.blendMode).toBeUndefined();
+  });
+
+  it("executes smart-merge passes and removes the merged source plate", async () => {
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: mergesPlanner });
+
+    await engine.open(TEST_FILE);
+    const project = await engine.separate({
+      colors: 12,
+      includeGray: false,
+      smartMerge: true,
+      smartMergeThreshold: 2,
+    });
+
+    // Blue merged into Cyan → only Original + Cyan remain
+    expect(project.layers).toHaveLength(2);
+    expect(project.layers[0]?.name).toBe("Original");
+    expect(project.layers[1]?.name).toBe("Cyan");
+  });
+
+  it("replaces plates on a second separate call", async () => {
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: twoPlatesPlanner });
+
+    await engine.open(TEST_FILE);
+    await engine.separate({ colors: 6, includeGray: false, smartMerge: false, smartMergeThreshold: 2 });
+    const project = await engine.separate({
+      colors: 12,
+      includeGray: true,
+      smartMerge: false,
+      smartMergeThreshold: 2,
+    });
+
+    // Still Original + 2 plates (fake planner always returns 2)
+    expect(project.layers).toHaveLength(3);
+    expect(project.settings.colors).toBe(12);
+  });
+
+  it("emits effect.applied:separate", async () => {
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: twoPlatesPlanner });
+    const events: CoreEvent[] = [];
+    engine.on((e) => events.push(e));
+
+    await engine.open(TEST_FILE);
+    events.length = 0; // discard the open event
+    await engine.separate({ colors: 6, includeGray: false, smartMerge: false, smartMergeThreshold: 2 });
+
+    expect(events).toHaveLength(1);
+    expect(events[0]).toEqual({ type: "effect.applied", effect: "separate" });
+  });
+
+  it("throws when called before open()", async () => {
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: twoPlatesPlanner });
     await expect(
       engine.separate({ colors: 6, includeGray: false, smartMerge: false, smartMergeThreshold: 2 }),
+    ).rejects.toThrow(/requires an open project/i);
+  });
+});
+
+// ─── reset ────────────────────────────────────────────────────────────────────
+
+describe("FlatGlCoreEngine — reset", () => {
+  it("removes plates and restores Original visibility", async () => {
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: twoPlatesPlanner });
+
+    await engine.open(TEST_FILE);
+    await engine.separate({ colors: 6, includeGray: false, smartMerge: false, smartMergeThreshold: 2 });
+    const project = await engine.reset();
+
+    expect(project.layers).toHaveLength(1);
+    expect(project.layers[0]?.name).toBe("Original");
+    expect(project.layers[0]?.visible).toBe(true);
+  });
+
+  it("preserves settings from the last separate() call", async () => {
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: twoPlatesPlanner });
+
+    await engine.open(TEST_FILE);
+    await engine.separate({ colors: 12, includeGray: true, smartMerge: false, smartMergeThreshold: 2 });
+    const project = await engine.reset();
+
+    expect(project.settings.colors).toBe(12);
+    expect(project.settings.includeGray).toBe(true);
+  });
+
+  it("throws when called before open()", async () => {
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: noPlatesPlanner });
+    await expect(engine.reset()).rejects.toThrow(/requires an open project/i);
+  });
+});
+
+// ─── clear ────────────────────────────────────────────────────────────────────
+
+describe("FlatGlCoreEngine — clear", () => {
+  it("discards the project and emits project.cleared", async () => {
+    const renderer = makeFakeRenderer();
+    const engine = createCoreEngine({ renderer, planner: twoPlatesPlanner });
+    const events: CoreEvent[] = [];
+    engine.on((e) => events.push(e));
+
+    const project = await engine.open(TEST_FILE);
+    await engine.separate({ colors: 6, includeGray: false, smartMerge: false, smartMergeThreshold: 2 });
+    events.length = 0;
+    engine.clear();
+
+    expect(events).toHaveLength(1);
+    expect(events[0]).toEqual({ type: "project.cleared", projectId: project.id });
+    expect(renderer.layerCount()).toBe(0);
+  });
+
+  it("is a no-op when no project is open", () => {
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: noPlatesPlanner });
+    expect(() => engine.clear()).not.toThrow();
+  });
+});
+
+// ─── destroy ──────────────────────────────────────────────────────────────────
+
+describe("FlatGlCoreEngine — destroy", () => {
+  it("destroys the renderer and emits project.destroyed", async () => {
+    const renderer = makeFakeRenderer();
+    const engine = createCoreEngine({ renderer, planner: noPlatesPlanner });
+    const events: CoreEvent[] = [];
+    engine.on((e) => events.push(e));
+
+    const project = await engine.open(TEST_FILE);
+    events.length = 0;
+    engine.destroy();
+
+    expect(renderer.destroyed).toBe(true);
+    expect(events).toHaveLength(1);
+    expect(events[0]).toEqual({ type: "project.destroyed", projectId: project.id });
+  });
+
+  it("destroys renderer but does not emit when no project is open", () => {
+    const renderer = makeFakeRenderer();
+    const engine = createCoreEngine({ renderer, planner: noPlatesPlanner });
+    const events: CoreEvent[] = [];
+    engine.on((e) => events.push(e));
+
+    engine.destroy();
+
+    expect(renderer.destroyed).toBe(true);
+    expect(events).toHaveLength(0);
+  });
+});
+
+// ─── on (event subscription) ──────────────────────────────────────────────────
+
+describe("FlatGlCoreEngine — on", () => {
+  it("returns an unsubscribe function that stops further events", async () => {
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: noPlatesPlanner });
+    const events: CoreEvent[] = [];
+
+    const unsubscribe = engine.on((e) => events.push(e));
+    unsubscribe();
+
+    await engine.open(TEST_FILE); // would emit project.opened
+    expect(events).toHaveLength(0);
+  });
+});
+
+// ─── unimplemented stubs ──────────────────────────────────────────────────────
+
+describe("FlatGlCoreEngine — unimplemented stubs", () => {
+  it("toggleGray throws not-implemented", async () => {
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: noPlatesPlanner });
+    await expect(engine.toggleGray(true)).rejects.toThrow(/not implemented/i);
+  });
+
+  it("setFilter throws not-implemented", async () => {
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: noPlatesPlanner });
+    await expect(
+      engine.setFilter("lid", { kind: "overlay", rgba: [1, 0, 0, 1] }),
     ).rejects.toThrow(/not implemented/i);
   });
 
-  it("CoreEngine.on throws not-implemented until Phase 8", () => {
-    const engine = createCoreEngine();
-    expect(() => engine.on(() => {})).toThrow(/not implemented/i);
+  it("removeFilter throws not-implemented", async () => {
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: noPlatesPlanner });
+    await expect(engine.removeFilter("lid", "overlay")).rejects.toThrow(/not implemented/i);
+  });
+
+  it("setLayerVisibility throws not-implemented", () => {
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: noPlatesPlanner });
+    expect(() => engine.setLayerVisibility("lid", true)).toThrow(/not implemented/i);
+  });
+
+  it("renameLayer throws not-implemented", () => {
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: noPlatesPlanner });
+    expect(() => engine.renameLayer("lid", "NewName")).toThrow(/not implemented/i);
+  });
+
+  it("mergeLayers throws not-implemented", async () => {
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: noPlatesPlanner });
+    await expect(engine.mergeLayers("a", "b")).rejects.toThrow(/not implemented/i);
+  });
+
+  it("removeLayer throws not-implemented", async () => {
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: noPlatesPlanner });
+    await expect(engine.removeLayer("lid")).rejects.toThrow(/not implemented/i);
+  });
+
+  it("exportLayer throws not-implemented", async () => {
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: noPlatesPlanner });
+    await expect(
+      engine.exportLayer("lid", { mimeType: "image/png", bitDepth: 8, colorType: 6, xPPU: 2835, yPPU: 2835 }),
+    ).rejects.toThrow(/not implemented/i);
   });
 });
