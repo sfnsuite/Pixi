@@ -41,6 +41,7 @@ import type {
 import { histogramService, separationPlanner as defaultPlanner } from "@sfn-ink-suite/algorithms";
 import { createFlatGlRenderer } from "@sfn-ink-suite/renderer";
 import { generateId } from "@sfn-ink-suite/shared";
+import { browserImageDecoder } from "./browserDecoder";
 
 // ─── Internal state ──────────────────────────────────────────────────────────
 
@@ -115,26 +116,6 @@ function toLayerModel(
   };
 }
 
-/**
- * Minimal fallback decoder for environments where no decoder is injected
- * (e.g. legacy test harnesses that only test structural engine behaviour and
- * do not need real pixel data).  Returns a 1×1 transparent pixel.
- *
- * NOT for production use.  Production code must inject browserImageDecoder
- * or an equivalent.
- */
-const noopDecoder: ImageDecoder = {
-  async decode(source: File | Blob): Promise<ImageRepresentation> {
-    return {
-      width: 1,
-      height: 1,
-      rgba: new Uint8Array([0, 0, 0, 0]),
-      mimeType: source instanceof File ? source.type : "image/unknown",
-      sourceName: source instanceof File ? source.name : "blob",
-    };
-  },
-};
-
 // ─── Dependency injection ────────────────────────────────────────────────────
 
 export interface CoreEngineDependencies {
@@ -143,8 +124,15 @@ export interface CoreEngineDependencies {
   /** Planner override — defaults to algorithms/separationPlanner. */
   planner?: SeparationPlanner;
   /**
-   * Image decoder override — defaults to noopDecoder (1×1 transparent pixel).
-   * Inject browserImageDecoder for production or a fake decoder in tests.
+   * Image decoder override — defaults to `browserImageDecoder`.
+   *
+   * The production default uses `createImageBitmap` / `OffscreenCanvas` /
+   * `getImageData` and therefore requires a browser (or browser-worker)
+   * environment.
+   *
+   * In Node unit tests inject an explicit fake decoder so the suite runs
+   * headlessly without browser APIs.  The exported `noopDecoder` can be used
+   * for legacy structural tests that do not need real pixel data.
    */
   decoder?: ImageDecoder;
 }
@@ -165,7 +153,7 @@ export class FlatGlCoreEngine implements CoreEngine {
   constructor(deps: CoreEngineDependencies = {}) {
     this.renderer = deps.renderer ?? createFlatGlRenderer();
     this.planner = deps.planner ?? defaultPlanner;
-    this.decoder = deps.decoder ?? noopDecoder;
+    this.decoder = deps.decoder ?? browserImageDecoder;
   }
 
   // ── open ──────────────────────────────────────────────────────────────────

@@ -5,6 +5,11 @@
  *
  * All tests inject a fake in-memory renderer and a minimal fake planner so
  * the suite runs headlessly in Node without @flat-gl/core.
+ *
+ * All tests that exercise structural engine behaviour (not pixel content) also
+ * inject `minimalDecoder` explicitly — the production default is
+ * `browserImageDecoder` which calls `createImageBitmap` and therefore cannot
+ * run in Node.
  */
 import { describe, expect, it } from "vitest";
 import type {
@@ -132,11 +137,33 @@ const mergesPlanner: SeparationPlanner = {
 
 const TEST_FILE = new File([new Uint8Array(4)], "test.png", { type: "image/png" });
 
+/**
+ * Minimal noop decoder — FOR TESTS ONLY.
+ *
+ * Returns a 1×1 transparent pixel without calling any browser APIs.
+ * Inject this (or makeFakeDecoder) when testing structural engine behaviour
+ * that does not depend on real pixel content.
+ *
+ * The production engine defaults to `browserImageDecoder`; this constant
+ * exists solely to keep legacy structural tests running in Node.
+ */
+const minimalDecoder: ImageDecoder = {
+  async decode(source: File | Blob): Promise<ImageRepresentation> {
+    return {
+      width: 1,
+      height: 1,
+      rgba: new Uint8Array([0, 0, 0, 0]),
+      mimeType: source instanceof File ? source.type : "image/unknown",
+      sourceName: source instanceof File ? source.name : "blob",
+    };
+  },
+};
+
 // ─── open ─────────────────────────────────────────────────────────────────────
 
 describe("FlatGlCoreEngine — open", () => {
   it("returns a project with a single Original layer", async () => {
-    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: noPlatesPlanner });
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: noPlatesPlanner , decoder: minimalDecoder });
     const project = await engine.open(TEST_FILE);
 
     expect(project.name).toBe("test.png");
@@ -147,7 +174,7 @@ describe("FlatGlCoreEngine — open", () => {
   });
 
   it("emits project.opened", async () => {
-    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: noPlatesPlanner });
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: noPlatesPlanner , decoder: minimalDecoder });
     const events: CoreEvent[] = [];
     engine.on((e) => events.push(e));
 
@@ -159,7 +186,7 @@ describe("FlatGlCoreEngine — open", () => {
 
   it("replaces a previous project without destroying the renderer", async () => {
     const renderer = makeFakeRenderer();
-    const engine = createCoreEngine({ renderer, planner: noPlatesPlanner });
+    const engine = createCoreEngine({ renderer, planner: noPlatesPlanner , decoder: minimalDecoder });
 
     await engine.open(TEST_FILE);
     const second = await engine.open(new File([new Uint8Array(4)], "second.png", { type: "image/png" }));
@@ -173,7 +200,7 @@ describe("FlatGlCoreEngine — open", () => {
 
 describe("FlatGlCoreEngine — separate", () => {
   it("adds plate layers and records updated settings", async () => {
-    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: twoPlatesPlanner });
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: twoPlatesPlanner , decoder: minimalDecoder });
 
     await engine.open(TEST_FILE);
     const project = await engine.separate({
@@ -193,7 +220,7 @@ describe("FlatGlCoreEngine — separate", () => {
   });
 
   it("applies linear-burn to non-white-family plates", async () => {
-    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: twoPlatesPlanner });
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: twoPlatesPlanner , decoder: minimalDecoder });
 
     await engine.open(TEST_FILE);
     const project = await engine.separate({
@@ -208,7 +235,7 @@ describe("FlatGlCoreEngine — separate", () => {
   });
 
   it("hides white-family plates (separate-whitebase)", async () => {
-    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: twoPlatesPlanner });
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: twoPlatesPlanner , decoder: minimalDecoder });
 
     await engine.open(TEST_FILE);
     const project = await engine.separate({
@@ -224,7 +251,7 @@ describe("FlatGlCoreEngine — separate", () => {
   });
 
   it("executes smart-merge passes and removes the merged source plate", async () => {
-    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: mergesPlanner });
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: mergesPlanner , decoder: minimalDecoder });
 
     await engine.open(TEST_FILE);
     const project = await engine.separate({
@@ -241,7 +268,7 @@ describe("FlatGlCoreEngine — separate", () => {
   });
 
   it("replaces plates on a second separate call", async () => {
-    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: twoPlatesPlanner });
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: twoPlatesPlanner , decoder: minimalDecoder });
 
     await engine.open(TEST_FILE);
     await engine.separate({ colors: 6, includeGray: false, smartMerge: false, smartMergeThreshold: 2 });
@@ -258,7 +285,7 @@ describe("FlatGlCoreEngine — separate", () => {
   });
 
   it("emits effect.applied:separate", async () => {
-    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: twoPlatesPlanner });
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: twoPlatesPlanner , decoder: minimalDecoder });
     const events: CoreEvent[] = [];
     engine.on((e) => events.push(e));
 
@@ -271,7 +298,7 @@ describe("FlatGlCoreEngine — separate", () => {
   });
 
   it("throws when called before open()", async () => {
-    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: twoPlatesPlanner });
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: twoPlatesPlanner , decoder: minimalDecoder });
     await expect(
       engine.separate({ colors: 6, includeGray: false, smartMerge: false, smartMergeThreshold: 2 }),
     ).rejects.toThrow(/requires an open project/i);
@@ -282,7 +309,7 @@ describe("FlatGlCoreEngine — separate", () => {
 
 describe("FlatGlCoreEngine — reset", () => {
   it("removes plates and restores Original visibility", async () => {
-    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: twoPlatesPlanner });
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: twoPlatesPlanner , decoder: minimalDecoder });
 
     await engine.open(TEST_FILE);
     await engine.separate({ colors: 6, includeGray: false, smartMerge: false, smartMergeThreshold: 2 });
@@ -294,7 +321,7 @@ describe("FlatGlCoreEngine — reset", () => {
   });
 
   it("preserves settings from the last separate() call", async () => {
-    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: twoPlatesPlanner });
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: twoPlatesPlanner , decoder: minimalDecoder });
 
     await engine.open(TEST_FILE);
     await engine.separate({ colors: 12, includeGray: true, smartMerge: false, smartMergeThreshold: 2 });
@@ -305,7 +332,7 @@ describe("FlatGlCoreEngine — reset", () => {
   });
 
   it("throws when called before open()", async () => {
-    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: noPlatesPlanner });
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: noPlatesPlanner , decoder: minimalDecoder });
     await expect(engine.reset()).rejects.toThrow(/requires an open project/i);
   });
 });
@@ -315,7 +342,7 @@ describe("FlatGlCoreEngine — reset", () => {
 describe("FlatGlCoreEngine — clear", () => {
   it("discards the project and emits project.cleared", async () => {
     const renderer = makeFakeRenderer();
-    const engine = createCoreEngine({ renderer, planner: twoPlatesPlanner });
+    const engine = createCoreEngine({ renderer, planner: twoPlatesPlanner , decoder: minimalDecoder });
     const events: CoreEvent[] = [];
     engine.on((e) => events.push(e));
 
@@ -330,7 +357,7 @@ describe("FlatGlCoreEngine — clear", () => {
   });
 
   it("is a no-op when no project is open", () => {
-    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: noPlatesPlanner });
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: noPlatesPlanner , decoder: minimalDecoder });
     expect(() => engine.clear()).not.toThrow();
   });
 });
@@ -340,7 +367,7 @@ describe("FlatGlCoreEngine — clear", () => {
 describe("FlatGlCoreEngine — destroy", () => {
   it("destroys the renderer and emits project.destroyed", async () => {
     const renderer = makeFakeRenderer();
-    const engine = createCoreEngine({ renderer, planner: noPlatesPlanner });
+    const engine = createCoreEngine({ renderer, planner: noPlatesPlanner , decoder: minimalDecoder });
     const events: CoreEvent[] = [];
     engine.on((e) => events.push(e));
 
@@ -355,7 +382,7 @@ describe("FlatGlCoreEngine — destroy", () => {
 
   it("destroys renderer but does not emit when no project is open", () => {
     const renderer = makeFakeRenderer();
-    const engine = createCoreEngine({ renderer, planner: noPlatesPlanner });
+    const engine = createCoreEngine({ renderer, planner: noPlatesPlanner , decoder: minimalDecoder });
     const events: CoreEvent[] = [];
     engine.on((e) => events.push(e));
 
@@ -370,7 +397,7 @@ describe("FlatGlCoreEngine — destroy", () => {
 
 describe("FlatGlCoreEngine — on", () => {
   it("returns an unsubscribe function that stops further events", async () => {
-    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: noPlatesPlanner });
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: noPlatesPlanner , decoder: minimalDecoder });
     const events: CoreEvent[] = [];
 
     const unsubscribe = engine.on((e) => events.push(e));
@@ -385,44 +412,44 @@ describe("FlatGlCoreEngine — on", () => {
 
 describe("FlatGlCoreEngine — unimplemented stubs", () => {
   it("toggleGray throws not-implemented", async () => {
-    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: noPlatesPlanner });
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: noPlatesPlanner , decoder: minimalDecoder });
     await expect(engine.toggleGray(true)).rejects.toThrow(/not implemented/i);
   });
 
   it("setFilter throws not-implemented", async () => {
-    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: noPlatesPlanner });
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: noPlatesPlanner , decoder: minimalDecoder });
     await expect(
       engine.setFilter("lid", { kind: "overlay", rgba: [1, 0, 0, 1] }),
     ).rejects.toThrow(/not implemented/i);
   });
 
   it("removeFilter throws not-implemented", async () => {
-    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: noPlatesPlanner });
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: noPlatesPlanner , decoder: minimalDecoder });
     await expect(engine.removeFilter("lid", "overlay")).rejects.toThrow(/not implemented/i);
   });
 
   it("setLayerVisibility throws not-implemented", () => {
-    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: noPlatesPlanner });
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: noPlatesPlanner , decoder: minimalDecoder });
     expect(() => engine.setLayerVisibility("lid", true)).toThrow(/not implemented/i);
   });
 
   it("renameLayer throws not-implemented", () => {
-    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: noPlatesPlanner });
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: noPlatesPlanner , decoder: minimalDecoder });
     expect(() => engine.renameLayer("lid", "NewName")).toThrow(/not implemented/i);
   });
 
   it("mergeLayers throws not-implemented", async () => {
-    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: noPlatesPlanner });
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: noPlatesPlanner , decoder: minimalDecoder });
     await expect(engine.mergeLayers("a", "b")).rejects.toThrow(/not implemented/i);
   });
 
   it("removeLayer throws not-implemented", async () => {
-    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: noPlatesPlanner });
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: noPlatesPlanner , decoder: minimalDecoder });
     await expect(engine.removeLayer("lid")).rejects.toThrow(/not implemented/i);
   });
 
   it("exportLayer throws not-implemented", async () => {
-    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: noPlatesPlanner });
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: noPlatesPlanner , decoder: minimalDecoder });
     await expect(
       engine.exportLayer("lid", { mimeType: "image/png", bitDepth: 8, colorType: 6, xPPU: 2835, yPPU: 2835 }),
     ).rejects.toThrow(/not implemented/i);
@@ -602,5 +629,43 @@ describe("FlatGlCoreEngine — separate uses real histogram", () => {
     expect(project.layers.find((l) => l.name === "Magenta")).toBeUndefined();
     // Red plate is present (it has pixels)
     expect(project.layers.find((l) => l.name === "Red")).toBeDefined();
+  });
+});
+
+// ─── Production decoder default regression ───────────────────────────────────
+
+describe("FlatGlCoreEngine — production decoder default", () => {
+  /**
+   * Regression: engine without an explicit decoder must NOT silently return
+   * a 1×1 transparent image for every file.
+   *
+   * The production default is browserImageDecoder (uses createImageBitmap).
+   * In Node.js, createImageBitmap is undefined, so open() throws — proving
+   * the 1×1 silent-fallback noopDecoder is no longer the default.
+   *
+   * If this test is ever run in a real browser environment and a fixture PNG
+   * is supplied, open() should succeed and return real dimensions.
+   */
+  it("defaults to browserImageDecoder — throws in Node where createImageBitmap is absent", async () => {
+    // No decoder injected: should use browserImageDecoder, not the 1×1 noopDecoder.
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: noPlatesPlanner });
+
+    // In Node.js createImageBitmap is not defined, so the default decoder throws.
+    // If noopDecoder were still the default, open() would silently succeed.
+    await expect(engine.open(TEST_FILE)).rejects.toThrow(/createImageBitmap/i);
+  });
+
+  it("injecting minimalDecoder explicitly produces 1×1 — this is TEST-ONLY behaviour", async () => {
+    // Documents that minimalDecoder (the legacy noop) is only acceptable in tests.
+    // Production must never silently decode an arbitrary file as 1×1 transparent.
+    const engine = createCoreEngine({
+      renderer: makeFakeRenderer(),
+      planner: noPlatesPlanner,
+      decoder: minimalDecoder,
+    });
+    const project = await engine.open(TEST_FILE);
+    // minimalDecoder produces 1×1 — this is the wrong behaviour for production.
+    // The test documents it, but minimalDecoder must never be used outside tests.
+    expect(project.size).toEqual({ width: 1, height: 1 });
   });
 });
