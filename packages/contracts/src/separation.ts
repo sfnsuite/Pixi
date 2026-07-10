@@ -23,7 +23,7 @@ export interface PlatePlan {
   id: LayerId;
   name: string;
   filter: FilterSpec;
-  overlay?: RGBA;
+  overlay?: RGBA | false;
   visible: boolean;
   blendMode?: BlendMode;
 }
