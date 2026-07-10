@@ -22,7 +22,12 @@ export interface LayerModel {
   blendMode?: BlendMode;
   filters: FilterSpec[];
   sourceKind: "original" | "plate" | "merged" | "solid";
-  overlay?: RGBA;
+  /**
+   * Overlay tint colour for the plate UI.  false means explicitly "no
+   * overlay" (White / WhiteBase plates); undefined means the field was
+   * not set at all.
+   */
+  overlay?: RGBA | false;
 }
 
 // separate/toggleGray/reset return the updated Project snapshot directly

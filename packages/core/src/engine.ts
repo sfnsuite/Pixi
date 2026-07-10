@@ -1,7 +1,7 @@
 /**
  * packages/core/src/engine.ts
  *
- * Phase 8 first draft of FlatGlCoreEngine.
+ * Phase 8 FlatGlCoreEngine.
  *
  * Implemented: open / separate / reset / clear / destroy / on
  * Stubs (Phase 8+): toggleGray / setFilter / removeFilter /
@@ -13,18 +13,20 @@
  * docs/separation-engine.md.  White-family plates (separate-white,
  * separate-whitebase) start hidden; all other plates use linear-burn.
  *
- * NOTE: Project.size is 0×0 until GL pixel extraction is validated in
- * Phase 8 (see tryComputeHistogram).  The planner's Black/White plates
- * also need corrected filter kinds for full pixel parity — that fix
- * belongs in packages/algorithms, not here.
+ * Histogram pipeline (Phase 8):
+ *   open() decodes the source image via the injected ImageDecoder and stores
+ *   the raw RGBA bytes as an ImageRepresentation.  separate() feeds those
+ *   bytes directly into histogramService.calculate() so that smart-merge
+ *   decisions reflect actual pixel content rather than a structural fallback.
  */
 import type {
   BlendMode,
   CoreEngine,
   CoreEvent,
   FilterSpec,
-  Histogram,
+  ImageDecoder,
   ImageExportOptions,
+  ImageRepresentation,
   LayerId,
   LayerModel,
   Project,
@@ -59,6 +61,12 @@ interface ProjectState {
    * and made visible again on reset.
    */
   originalLayerId: LayerId;
+  /**
+   * Decoded pixel data for the currently open image.
+   * Used by separate() to compute the histogram without requiring a GL
+   * pixel read-back.
+   */
+  imageRepresentation: ImageRepresentation;
 }
 
 // ─── Constants ───────────────────────────────────────────────────────────────
@@ -108,41 +116,24 @@ function toLayerModel(
 }
 
 /**
- * Extract pixels from a render layer and compute its histogram.
- * Returns null when @flat-gl/core is unavailable (headless Node, Phase 7
- * constraint).  The caller falls back to an empty histogram so that
- * separation can proceed structurally; Phase 8 must validate pixel output
- * against golden fixtures once the GL runtime is available.
+ * Minimal fallback decoder for environments where no decoder is injected
+ * (e.g. legacy test harnesses that only test structural engine behaviour and
+ * do not need real pixel data).  Returns a 1×1 transparent pixel.
+ *
+ * NOT for production use.  Production code must inject browserImageDecoder
+ * or an equivalent.
  */
-function tryComputeHistogram(
-  renderer: Renderer,
-  renderLayer: RenderLayer,
-  size: Size,
-): Histogram | null {
-  if (size.width === 0 || size.height === 0) {
-    return null; // size unknown before GL is confirmed in Phase 8
-  }
-  try {
-    const pixels = renderer.extractPixels(renderLayer, size);
-    return histogramService.calculate(pixels, size.width, size.height);
-  } catch {
-    // @flat-gl/core not available in headless Node; deferred to Phase 8.
-    return null;
-  }
-}
-
-/** Empty-histogram fallback used when GL pixel extraction is unavailable. */
-function emptyHistogram(): Histogram {
-  return {
-    white: 0,
-    black: 0,
-    gray: 0,
-    transparent: 0,
-    hueDegrees: new Float32Array(360),
-    sixHueSplits: [0, 0, 0, 0, 0, 0],
-    twelveHueSplits: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-  };
-}
+const noopDecoder: ImageDecoder = {
+  async decode(source: File | Blob): Promise<ImageRepresentation> {
+    return {
+      width: 1,
+      height: 1,
+      rgba: new Uint8Array([0, 0, 0, 0]),
+      mimeType: source instanceof File ? source.type : "image/unknown",
+      sourceName: source instanceof File ? source.name : "blob",
+    };
+  },
+};
 
 // ─── Dependency injection ────────────────────────────────────────────────────
 
@@ -151,6 +142,11 @@ export interface CoreEngineDependencies {
   renderer?: Renderer;
   /** Planner override — defaults to algorithms/separationPlanner. */
   planner?: SeparationPlanner;
+  /**
+   * Image decoder override — defaults to noopDecoder (1×1 transparent pixel).
+   * Inject browserImageDecoder for production or a fake decoder in tests.
+   */
+  decoder?: ImageDecoder;
 }
 
 // ─── Engine ──────────────────────────────────────────────────────────────────
@@ -158,6 +154,7 @@ export interface CoreEngineDependencies {
 export class FlatGlCoreEngine implements CoreEngine {
   private readonly renderer: Renderer;
   private readonly planner: SeparationPlanner;
+  private readonly decoder: ImageDecoder;
 
   /** Current project state, or null when no project is open. */
   private state: ProjectState | null = null;
@@ -168,6 +165,7 @@ export class FlatGlCoreEngine implements CoreEngine {
   constructor(deps: CoreEngineDependencies = {}) {
     this.renderer = deps.renderer ?? createFlatGlRenderer();
     this.planner = deps.planner ?? defaultPlanner;
+    this.decoder = deps.decoder ?? noopDecoder;
   }
 
   // ── open ──────────────────────────────────────────────────────────────────
@@ -175,16 +173,40 @@ export class FlatGlCoreEngine implements CoreEngine {
   /**
    * Load an image file and create a project containing a single "Original"
    * layer.  Any previously open project is silently discarded first.
+   *
+   * Decodes the source image via the injected ImageDecoder and validates
+   * that the resulting dimensions are non-zero and that the RGBA buffer
+   * length matches width × height × 4.  The ImageRepresentation is stored
+   * in project state so that separate() can compute a real histogram without
+   * a WebGL pixel read-back.
    */
   async open(source: File): Promise<Project> {
     // Discard any previous project without emitting project.cleared.
     this.releaseState();
 
+    // Decode the source image to obtain dimensions and raw pixel data.
+    const imageRep = await this.decoder.decode(source);
+
+    if (imageRep.width <= 0 || imageRep.height <= 0) {
+      throw new Error(
+        `@sfn-ink-suite/core: decoded image has invalid dimensions ` +
+        `(${imageRep.width}×${imageRep.height}). Width and height must both be > 0.`,
+      );
+    }
+
+    const expectedBytes = imageRep.width * imageRep.height * 4;
+    if (imageRep.rgba.length !== expectedBytes) {
+      throw new Error(
+        `@sfn-ink-suite/core: RGBA buffer length mismatch — expected ` +
+        `${expectedBytes} bytes for ${imageRep.width}×${imageRep.height} image, ` +
+        `got ${imageRep.rgba.length}.`,
+      );
+    }
+
     const renderLayer = await this.renderer.createLayer(source);
 
     const projectId: ProjectId = generateId();
-    // Project size starts at 0×0; GL dimensions will be confirmed in Phase 8.
-    const size: Size = { width: 0, height: 0 };
+    const size: Size = { width: imageRep.width, height: imageRep.height };
 
     const originalModel = toLayerModel(renderLayer, {
       name: "Original",
@@ -204,6 +226,7 @@ export class FlatGlCoreEngine implements CoreEngine {
       project,
       renderLayers: new Map([[renderLayer.id, renderLayer]]),
       originalLayerId: renderLayer.id,
+      imageRepresentation: imageRep,
     };
 
     this.emit({ type: "project.opened", projectId });
@@ -217,7 +240,8 @@ export class FlatGlCoreEngine implements CoreEngine {
    *
    * Steps:
    *  1. Remove any existing separation plates (Original is always kept).
-   *  2. Compute histogram for smart-merge decisions (fallback: empty).
+   *  2. Compute histogram directly from the stored ImageRepresentation RGBA
+   *     bytes.  Smart-merge decisions therefore reflect actual pixel content.
    *  3. Ask SeparationPlanner for a declarative SeparationPlan.
    *  4. Clone Original for each plate; apply its separation filter plus
    *     the legacy visibility/blend rules from SeparateLayerEffect:
@@ -229,7 +253,7 @@ export class FlatGlCoreEngine implements CoreEngine {
    */
   async separate(settings: SeparationSettings): Promise<Project> {
     const state = this.requireState("separate");
-    const { originalLayerId } = state;
+    const { originalLayerId, imageRepresentation } = state;
 
     const originalRL = state.renderLayers.get(originalLayerId);
     if (!originalRL) {
@@ -239,9 +263,12 @@ export class FlatGlCoreEngine implements CoreEngine {
     // 1. Remove previous plates; keep Original.
     this.removePlates(state);
 
-    // 2. Histogram (best-effort; empty fallback preserves structural correctness).
-    const histogram =
-      tryComputeHistogram(this.renderer, originalRL, state.project.size) ?? emptyHistogram();
+    // 2. Compute histogram from the decoded RGBA bytes.
+    const histogram = histogramService.calculate(
+      imageRepresentation.rgba,
+      imageRepresentation.width,
+      imageRepresentation.height,
+    );
 
     // 3. Separation plan.
     const plan: SeparationPlan = this.planner.plan({

@@ -7,7 +7,15 @@
  * the suite runs headlessly in Node without @flat-gl/core.
  */
 import { describe, expect, it } from "vitest";
-import type { CoreEvent, RenderLayer, Renderer, SeparationPlanner } from "@sfn-ink-suite/contracts";
+import type {
+  CoreEvent,
+  Histogram,
+  ImageDecoder,
+  ImageRepresentation,
+  RenderLayer,
+  Renderer,
+  SeparationPlanner,
+} from "@sfn-ink-suite/contracts";
 import { createCoreEngine } from "./index";
 
 // ─── Fake renderer ────────────────────────────────────────────────────────────
@@ -418,5 +426,181 @@ describe("FlatGlCoreEngine — unimplemented stubs", () => {
     await expect(
       engine.exportLayer("lid", { mimeType: "image/png", bitDepth: 8, colorType: 6, xPPU: 2835, yPPU: 2835 }),
     ).rejects.toThrow(/not implemented/i);
+  });
+});
+
+// ─── Decoder helpers ──────────────────────────────────────────────────────────
+
+/**
+ * Build a fake ImageDecoder that returns a preset ImageRepresentation.
+ * No browser APIs are used; safe in Node test environment.
+ */
+function makeFakeDecoder(
+  width: number,
+  height: number,
+  rgba: Uint8Array,
+): ImageDecoder {
+  return {
+    async decode(source: File | Blob): Promise<ImageRepresentation> {
+      return {
+        width,
+        height,
+        rgba,
+        mimeType: source instanceof File ? source.type : "image/unknown",
+        sourceName: source instanceof File ? source.name : "blob",
+      };
+    },
+  };
+}
+
+/** Build a solid-color RGBA buffer of size width × height. */
+function solidRgba(width: number, height: number, r: number, g: number, b: number, a = 255): Uint8Array {
+  const buf = new Uint8Array(width * height * 4);
+  for (let i = 0; i < width * height; i++) {
+    buf[i * 4 + 0] = r;
+    buf[i * 4 + 1] = g;
+    buf[i * 4 + 2] = b;
+    buf[i * 4 + 3] = a;
+  }
+  return buf;
+}
+
+// ─── open — decoder wiring ────────────────────────────────────────────────────
+
+describe("FlatGlCoreEngine — open with injected decoder", () => {
+  it("stores real width and height from injected decoder", async () => {
+    const rgba = new Uint8Array(100 * 80 * 4); // all transparent
+    const decoder = makeFakeDecoder(100, 80, rgba);
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: noPlatesPlanner, decoder });
+
+    const project = await engine.open(TEST_FILE);
+
+    expect(project.size).toEqual({ width: 100, height: 80 });
+  });
+
+  it("rejects open when decoder returns 0×0 dimensions", async () => {
+    const decoder = makeFakeDecoder(0, 0, new Uint8Array(0));
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: noPlatesPlanner, decoder });
+
+    await expect(engine.open(TEST_FILE)).rejects.toThrow(/invalid.*dimension|0×0|width.*height/i);
+  });
+
+  it("rejects open when RGBA length does not match width × height × 4", async () => {
+    // width=10, height=10 → expected 400 bytes; supply only 16
+    const decoder = makeFakeDecoder(10, 10, new Uint8Array(16));
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: noPlatesPlanner, decoder });
+
+    await expect(engine.open(TEST_FILE)).rejects.toThrow(/rgba.*length|mismatch/i);
+  });
+
+  it("open replacement releases the previous renderer layer", async () => {
+    const renderer = makeFakeRenderer();
+    const rgba = new Uint8Array(1 * 1 * 4);
+    const decoder = makeFakeDecoder(1, 1, rgba);
+    const engine = createCoreEngine({ renderer, planner: noPlatesPlanner, decoder });
+
+    await engine.open(TEST_FILE);
+    expect(renderer.layerCount()).toBe(1);
+
+    await engine.open(new File([new Uint8Array(4)], "second.png", { type: "image/png" }));
+    // Previous layer is released; only the new Original layer remains.
+    expect(renderer.layerCount()).toBe(1);
+  });
+});
+
+// ─── separate — real histogram ────────────────────────────────────────────────
+
+describe("FlatGlCoreEngine — separate uses real histogram", () => {
+  it("passes the exact calculated histogram to the planner (not empty)", async () => {
+    // 2 pure-red pixels: histogram should have Red hue split > 0
+    const rgba = solidRgba(2, 1, 255, 0, 0);
+    const decoder = makeFakeDecoder(2, 1, rgba);
+    let capturedHistogram: Histogram | null = null;
+
+    const capturePlanner: SeparationPlanner = {
+      plan({ histogram, sourceLayerId }) {
+        capturedHistogram = histogram;
+        return { sourceLayerId, plates: [], merges: [] };
+      },
+    };
+
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: capturePlanner, decoder });
+    await engine.open(TEST_FILE);
+    await engine.separate({ colors: 6, includeGray: false, smartMerge: false, smartMergeThreshold: 2 });
+
+    expect(capturedHistogram).not.toBeNull();
+    // Red is sixHueSplits[0]; it must be > 0 for a pure red image.
+    expect((capturedHistogram as Histogram).sixHueSplits[0]).toBeGreaterThan(0);
+  });
+
+  it("pure red image produces dominant Red split and zero for other hues", async () => {
+    const rgba = solidRgba(10, 10, 255, 0, 0);
+    const decoder = makeFakeDecoder(10, 10, rgba);
+    let histogram: Histogram | null = null;
+
+    const capturePlanner: SeparationPlanner = {
+      plan({ histogram: h, sourceLayerId }) {
+        histogram = h;
+        return { sourceLayerId, plates: [], merges: [] };
+      },
+    };
+
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: capturePlanner, decoder });
+    await engine.open(TEST_FILE);
+    await engine.separate({ colors: 6, includeGray: false, smartMerge: false, smartMergeThreshold: 2 });
+
+    expect(histogram).not.toBeNull();
+    const h = histogram as Histogram;
+    expect(h.sixHueSplits[0]).toBe(100); // Red bucket = all 100 pixels
+    for (let i = 1; i < 6; i++) {
+      expect(h.sixHueSplits[i]).toBe(0);  // Yellow/Green/Cyan/Blue/Magenta = 0
+    }
+  });
+
+  it("transparent pixels increment the transparent count in the histogram", async () => {
+    // 1 opaque red + 1 fully transparent
+    const rgba = new Uint8Array([255, 0, 0, 255, 0, 0, 0, 0]);
+    const decoder = makeFakeDecoder(2, 1, rgba);
+    let histogram: Histogram | null = null;
+
+    const capturePlanner: SeparationPlanner = {
+      plan({ histogram: h, sourceLayerId }) {
+        histogram = h;
+        return { sourceLayerId, plates: [], merges: [] };
+      },
+    };
+
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: capturePlanner, decoder });
+    await engine.open(TEST_FILE);
+    await engine.separate({ colors: 6, includeGray: false, smartMerge: false, smartMergeThreshold: 2 });
+
+    expect((histogram as Histogram).transparent).toBe(1);
+  });
+
+  it("smart merge uses real histogram — red-only image drops non-red hue plates", async () => {
+    // All pixels pure red → Yellow/Green/Cyan/Blue/Magenta have split=0 → dropped by smartMerge
+    const rgba = solidRgba(6, 1, 255, 0, 0);
+    const decoder = makeFakeDecoder(6, 1, rgba);
+
+    // Use the real separation planner so smart-merge logic runs against real histogram
+    const { separationPlanner: realPlanner } = await import("@sfn-ink-suite/algorithms");
+    const engine = createCoreEngine({ renderer: makeFakeRenderer(), planner: realPlanner, decoder });
+
+    await engine.open(TEST_FILE);
+    const project = await engine.separate({
+      colors: 6,
+      includeGray: false,
+      smartMerge: true,
+      smartMergeThreshold: 2,
+    });
+
+    // Non-red hue plates are dropped because their split count is 0
+    expect(project.layers.find((l) => l.name === "Yellow")).toBeUndefined();
+    expect(project.layers.find((l) => l.name === "Green")).toBeUndefined();
+    expect(project.layers.find((l) => l.name === "Cyan")).toBeUndefined();
+    expect(project.layers.find((l) => l.name === "Blue")).toBeUndefined();
+    expect(project.layers.find((l) => l.name === "Magenta")).toBeUndefined();
+    // Red plate is present (it has pixels)
+    expect(project.layers.find((l) => l.name === "Red")).toBeDefined();
   });
 });
